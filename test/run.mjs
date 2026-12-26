@@ -14,6 +14,7 @@ const sessions = [
   { id: 's3', title: 'subagent', parentID: 's2', time: { created: now - 60e3, updated: now - 60e3 } },
   { id: 's4', title: 'big session', parentID: null, time: { created: now - 2000, updated: now - 2000 } },
   { id: 's5', title: 'unreadable', parentID: null, time: { created: now - 1000, updated: now - 1000 } },
+  { id: 's6', title: 'tars usage formats', parentID: null, time: { created: now - 40e3, updated: now - 40e3 } },
 ];
 
 const messages = {
@@ -37,6 +38,21 @@ const messages = {
 
 let extraS2 = false;
 let extraS2b = false;
+let extraS6 = false;
+
+// Provider/gateway usage shapes: cached_input aliases, raw usage fields,
+// explicit cost (number, {usd}, numeric string) that must win over estimates.
+const tarsMessages = [
+  { id: 't1', type: 'user', time: { created: now - 40e3 }, text: 'tars prompt' },
+  { id: 't2', type: 'assistant', agent: 'build', model: { id: 'deepseek-v4.1-flash', providerID: 'tars' }, time: { created: now - 39e3 }, cost: 0.004, tokens: { input: 100, output: 50, reasoning: 10, cached_input: 200 } },
+  // OpenAI-style inclusive prompt/completion: cached + reasoning are subsets
+  { id: 't3', type: 'assistant', agent: 'review', model: { id: 'claude-opus-5-5', providerID: 'tars' }, time: { created: now - 38e3 }, usage: { cost: { usd: 0.006, source: 'provider' }, prompt_tokens: 300, completion_tokens: 60, prompt_tokens_details: { cached_tokens: 200, cache_write_tokens: 20 }, completion_tokens_details: { reasoning_tokens: 15 } } },
+  { id: 't4', type: 'assistant', agent: 'build', model: { id: 'gpt-6-luna', providerID: 'tars' }, time: { created: now - 37e3 }, cost: 0.008, usage: { cost: 0.999 }, tokens: { input: 10, output: 20, reasoning: 0, cache: { read: 30, write: 5 }, cached_input: 999, cache_created_input_tokens: 888 } },
+  { id: 't5', type: 'assistant', agent: 'plan', model: { id: 'gemini-4-carbon', providerID: 'tars' }, time: { created: now - 36e3 }, cost: '0.012', tokens: { prompt_cache_hit_tokens: 77, cached_input: 999, input_tokens: '8', output_tokens: 4, cache_created_input_tokens: 3 } },
+  // explicit 0 wins over aliases; malformed aliases fall through
+  { id: 't6', type: 'assistant', agent: 'build', model: { id: 'gpt-6-luna', providerID: 'tars' }, time: { created: now - 35e3 }, cost: 0, usage: { cost: 0.01 }, tokens: { input: 0, prompt_tokens: 500, output: null, completion_tokens: 10, cache: { read: 0 }, cached_input: 999 } },
+  { id: 't7', type: 'assistant', agent: 'plan', model: { id: 'glm-5.3', providerID: 'tars' }, time: { created: now - 34e3 }, cost: '', usage: { cost: { usd: '0.002' }, input_tokens: 5, output_tokens: 3 } },
+];
 
 const oc = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -45,7 +61,7 @@ const oc = http.createServer((req, res) => {
   if (url.pathname === '/api/session') {
     const cursor = url.searchParams.get('cursor');
     if (!cursor) return json({ data: [sessions[0], sessions[1]], cursor: { next: 'page2' } });
-    return json({ data: [sessions[2], sessions[3], sessions[4]], cursor: {} });
+    return json({ data: [sessions[2], sessions[3], sessions[4], sessions[5]], cursor: {} });
   }
   const m = url.pathname.match(/^\/api\/session\/([^/]+)\/message$/);
   if (m) {
@@ -65,6 +81,7 @@ const oc = http.createServer((req, res) => {
         step('m14', 'build', 'nex-n2.5-pro', 'nex-agi', 20e3),
       ];
     }
+    if (sid === 's6') return json({ data: extraS6 ? tarsMessages : [], cursor: {} });
     if (sid === 's5') return boom(); // never readable -> overflow
     if (sid === 's4' && Number(url.searchParams.get('limit') ?? 0) > 25) return boom(); // force halving
     const cursor = url.searchParams.get('cursor');
@@ -84,6 +101,13 @@ const ocPort = oc.address().port;
 
 const dataDir = '/tmp/opencode/agent-stats-test';
 fs.rmSync(dataDir, { recursive: true, force: true });
+// Seed a v3 snapshot with bogus records: the v4 parser must invalidate it
+// and rescan rather than serving stale cost/tokens from disk.
+fs.mkdirSync(dataDir, { recursive: true });
+fs.writeFileSync(`${dataDir}/state.json`, JSON.stringify({
+  v: 3, complete: true, incomplete: false, savedAt: Date.now(),
+  sessions: { s1: { u: old, r: [[old + 1, 1, 'stale', 'tars', 'stale-model', 999, 999, '']] } },
+}));
 
 // Stub OpenCode config with per-model display names (hermetic: the service
 // must never read this machine's real opencode.json during tests).
@@ -172,7 +196,8 @@ try {
   const anon = await fetch(`http://127.0.0.1:${svcPort}/stats`);
   assert.equal(anon.status, 401);
 
-  // first full scan (fresh)
+  // first full scan (fresh); if the seeded v3 snapshot had been accepted,
+  // these totals would still include its 999 cost/tokens records
   const all = await statsUntilComplete({ period: 'all', fresh: '1' });
   const d = all.data;
   assert.equal(d.incomplete, true, `incomplete flag: ${JSON.stringify(d.totals)}`); // s5 unreadable
@@ -299,6 +324,29 @@ try {
   assert.ok(meta && meta.effort === '' && meta.name === 'Muse Spark 1.1', `meta no default: ${JSON.stringify(d2.pairs)}`);
   const nex = d2.pairs.find((p) => p.model === 'nex-agi/nex-n2.5-pro');
   assert.ok(nex && nex.effort === 'medium' && nex.name === 'Nex-N2.5 Pro', `nex default medium: ${JSON.stringify(d2.pairs)}`);
+
+  // tars / alternative usage formats: explicit cost wins (m.cost > usage.cost),
+  // cached_input and raw usage aliases map into the existing five token buckets
+  // with no alias double-counting.
+  extraS6 = true;
+  sessions[5].time.updated = now + 2; // re-bump so the session is re-read
+  const wave3 = await statsUntilComplete({ period: 'all', fresh: '1' });
+  const d3 = wave3.data;
+  assert.ok(approx(d3.totals.prompts - d2.totals.prompts, 1), `wave3 prompts delta: ${JSON.stringify(d3.totals)}`);
+  assert.equal(d3.totals.steps - d2.totals.steps, 6, `wave3 steps delta: ${JSON.stringify(d3.totals)}`);
+  assert.ok(approx(d3.totals.cost - d2.totals.cost, 0.032), `wave3 cost delta: ${d3.totals.cost - d2.totals.cost}`);
+  assert.equal(d3.totals.tokens - d2.totals.tokens, 895, `wave3 tokens delta: ${d3.totals.tokens - d2.totals.tokens}`);
+  const tarsPair = (agent, model) => d3.pairs.find((p) => p.agent === agent && p.model === `tars/${model}`);
+  const tp1 = tarsPair('build', 'deepseek-v4.1-flash');
+  assert.ok(tp1 && tp1.prompts === 1 && tp1.steps === 1 && approx(tp1.cost, 0.004) && tp1.tokens === 360, `cached_input alias: ${JSON.stringify(tp1)}`);
+  const tp2 = tarsPair('review', 'claude-opus-5-5');
+  assert.ok(tp2 && tp2.steps === 1 && approx(tp2.cost, 0.006) && tp2.tokens === 360, `OpenAI-inclusive raw usage + {usd} cost: ${JSON.stringify(tp2)}`);
+  const tp3 = tarsPair('build', 'gpt-6-luna');
+  assert.ok(tp3 && tp3.steps === 2 && approx(tp3.cost, 0.008) && tp3.tokens === 75, `m.cost wins, normalized buckets win: ${JSON.stringify(tp3)}`);
+  const tp4 = tarsPair('plan', 'gemini-4-carbon');
+  assert.ok(tp4 && tp4.steps === 1 && approx(tp4.cost, 0.012) && tp4.tokens === 92, `string cost + raw token aliases: ${JSON.stringify(tp4)}`);
+  const tp5 = tarsPair('plan', 'glm-5.3');
+  assert.ok(tp5 && tp5.steps === 1 && approx(tp5.cost, 0.002) && tp5.tokens === 8, `malformed cost falls through: ${JSON.stringify(tp5)}`);
 
   // missing config file -> built-in map fallback, service still answers
   svc.kill('SIGKILL');

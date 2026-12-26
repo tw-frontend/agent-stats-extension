@@ -23,7 +23,9 @@ if (!TOKEN || !OC_URL || !PORT) {
 // one message record: [timeMs, kind(0=prompt,1=step), agent, provider, model, cost, tokens, effortVariant]
 type Rec = [number, 0 | 1, string, string, string, number, number, string];
 type SessionState = { u: number; r: Rec[] };
-type Persisted = { v: 3; complete: boolean; incomplete: boolean; savedAt: number; sessions: Record<string, SessionState> };
+// v4: parser tolerates alternative provider usage fields and explicit cost,
+// so v3 snapshots must be rescanned rather than served with stale records.
+type Persisted = { v: 4; complete: boolean; incomplete: boolean; savedAt: number; sessions: Record<string, SessionState> };
 
 const DAY = 86_400_000;
 const SLICE_MS = 2_500;          // work budget per /stats call (RPC limit is 20 s)
@@ -142,7 +144,7 @@ function isValidRec(r: unknown): r is Rec {
 function loadState(): Persisted {
   try {
     const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    if (raw && raw.v === 3 && raw.sessions && typeof raw.sessions === 'object') {
+    if (raw && raw.v === 4 && raw.sessions && typeof raw.sessions === 'object') {
       const sessions: Record<string, SessionState> = {};
       let dropped = 0;
       for (const [id, val] of Object.entries(raw.sessions as Record<string, unknown>)) {
@@ -154,7 +156,7 @@ function loadState(): Persisted {
         }
       }
       return {
-        v: 3,
+        v: 4,
         complete: !!raw.complete && dropped === 0,
         incomplete: !!raw.incomplete || dropped > 0,
         savedAt: Number(raw.savedAt) || 0,
@@ -164,7 +166,7 @@ function loadState(): Persisted {
   } catch {
     // missing or corrupt file -> start fresh
   }
-  return { v: 3, complete: false, incomplete: false, savedAt: 0, sessions: {} };
+  return { v: 4, complete: false, incomplete: false, savedAt: 0, sessions: {} };
 }
 
 const state: Persisted = loadState();
@@ -187,6 +189,90 @@ function num(v: unknown): number {
 
 function str(v: unknown): string {
   return typeof v === 'string' ? v : '';
+}
+
+// Strict finite number: accepts numbers and numeric strings, rejects empty
+// strings, booleans, null and objects, and preserves an explicit 0. Token
+// buckets use min=0 so a negative sentinel never corrupts totals or blocks
+// alias fallthrough; cost allows negatives (credits/refunds).
+function finite(v: unknown, min = -Infinity): number | undefined {
+  if (typeof v === 'number') return Number.isFinite(v) && v >= min ? v : undefined;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= min ? n : undefined;
+  }
+  return undefined;
+}
+
+function costOf(v: unknown): number | undefined {
+  const direct = finite(v);
+  if (direct !== undefined) return direct;
+  if (v && typeof v === 'object') return finite((v as any).usd);
+  return undefined;
+}
+
+function firstNum(...vals: unknown[]): number {
+  for (const v of vals) {
+    const n = finite(v, 0);
+    if (n !== undefined) return n;
+  }
+  return 0;
+}
+
+// OpenCode normally emits a normalized top-level `cost` (taken from the
+// provider's usage.cost) plus `tokens.{input,output,reasoning,cache.{read,write}}`.
+// Some provider/gateway responses surface raw usage field names instead, with
+// an explicit `cost` that must take precedence over anything estimated.
+function msgCost(m: any): number {
+  return costOf(m?.cost)
+    ?? costOf(m?.usage?.cost)
+    ?? costOf(m?.tokens?.cost)
+    ?? costOf(m?.usage?.total_cost)
+    ?? costOf(m?.usage?.cost_usd)
+    ?? 0;
+}
+
+// Resolve each of the five buckets once (normalized field first, then raw
+// aliases in OpenCode's precedence), so aliases of one component are never
+// counted twice. OpenCode's normalized `tokens.input` is non-cached input and
+// `tokens.output` excludes reasoning; when falling back to OpenAI-style
+// inclusive `prompt_tokens` / `completion_tokens`, subtract those subsets so
+// the sum stays the same distinct-token metric.
+function msgTokens(m: any): number {
+  const tk = m?.tokens;
+  const u = m?.usage;
+  if (!tk && !u) return 0;
+  const reasoning = firstNum(
+    tk?.reasoning, tk?.reasoning_tokens, tk?.completion_tokens_details?.reasoning_tokens,
+    u?.reasoning_tokens, u?.completion_tokens_details?.reasoning_tokens,
+  );
+  const cacheRead = firstNum(
+    tk?.cache?.read, u?.cache?.read,
+    tk?.prompt_tokens_details?.cached_tokens, tk?.prompt_cache_hit_tokens, tk?.cached_tokens,
+    tk?.cache_read_input_tokens, tk?.cached_input,
+    u?.prompt_tokens_details?.cached_tokens, u?.prompt_cache_hit_tokens, u?.cached_tokens,
+    u?.cache_read_input_tokens, u?.cached_input,
+  );
+  const cacheWrite = firstNum(
+    tk?.cache?.write, u?.cache?.write,
+    tk?.prompt_tokens_details?.cache_write_tokens, tk?.cache_created_input_tokens,
+    tk?.cache_creation_input_tokens,
+    u?.prompt_tokens_details?.cache_write_tokens, u?.cache_created_input_tokens,
+    u?.cache_creation_input_tokens,
+  );
+  // input_tokens / output_tokens (Anthropic-style) are treated as disjoint
+  // from cache and reasoning, matching OpenCode's normalized buckets.
+  const inputRaw = finite(tk?.input, 0) ?? finite(tk?.input_tokens, 0)
+    ?? finite(u?.input_tokens, 0) ?? finite(u?.input, 0);
+  const input = inputRaw !== undefined
+    ? inputRaw
+    : Math.max(0, firstNum(tk?.prompt_tokens, u?.prompt_tokens) - cacheRead - cacheWrite);
+  const outputRaw = finite(tk?.output, 0) ?? finite(tk?.output_tokens, 0)
+    ?? finite(u?.output_tokens, 0) ?? finite(u?.output, 0);
+  const output = outputRaw !== undefined
+    ? outputRaw
+    : Math.max(0, firstNum(tk?.completion_tokens, u?.completion_tokens) - reasoning);
+  return input + output + reasoning + cacheRead + cacheWrite;
 }
 
 function msgTime(m: any): number {
@@ -323,11 +409,7 @@ async function collectSession(sid: string, updated: number, deadline: number): P
       const model = canonicalModel(str(m?.model?.id) || str(m?.modelID) || 'unknown');
       const variant = str(m?.model?.variant);
       const provider = str(m?.model?.providerID) || str(m?.providerID);
-      const tk = m?.tokens;
-      const tokens = tk
-        ? num(tk.input) + num(tk.output) + num(tk.reasoning) + num(tk.cache?.read) + num(tk.cache?.write)
-        : 0;
-      recs.push([msgTime(m), 1, str(m?.agent) || 'unknown', provider, model, num(m?.cost), tokens, variant]);
+      recs.push([msgTime(m), 1, str(m?.agent) || 'unknown', provider, model, msgCost(m), msgTokens(m), variant]);
     } else if (type === 'user') {
       recs.push([msgTime(m), 0, '', '', '', 0, 0, '']);
     }

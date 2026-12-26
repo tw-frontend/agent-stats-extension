@@ -75,6 +75,13 @@ model, cost, tokens, variant`) in its own extension data dir, and aggregates on
 demand. Read-only; it never writes to OpenCode. If a session is too large to read
 fully, the panel says so instead of silently understating the totals.
 
+Usage parsing prefers an explicit provider `cost` (top-level `cost`, then
+`usage.cost` including `{ usd }`) and tolerates alternative token field names
+such as `cached_input`, `prompt_tokens_details.cached_tokens` and
+`cache_read_input_tokens`, while avoiding double-counting aliases or subsets.
+Upgrading to v1.0.5 invalidates the older v3 snapshot and triggers one full
+rescan so historical sessions are recomputed with the new parser.
+
 ## Development
 
 ```bash

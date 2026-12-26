@@ -105,7 +105,7 @@ function isValidRec(r) {
 function loadState() {
   try {
     const raw = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-    if (raw && raw.v === 3 && raw.sessions && typeof raw.sessions === "object") {
+    if (raw && raw.v === 4 && raw.sessions && typeof raw.sessions === "object") {
       const sessions = {};
       let dropped = 0;
       for (const [id, val] of Object.entries(raw.sessions)) {
@@ -117,7 +117,7 @@ function loadState() {
         }
       }
       return {
-        v: 3,
+        v: 4,
         complete: !!raw.complete && dropped === 0,
         incomplete: !!raw.incomplete || dropped > 0,
         savedAt: Number(raw.savedAt) || 0,
@@ -125,7 +125,7 @@ function loadState() {
       };
     }
   } catch {}
-  return { v: 3, complete: false, incomplete: false, savedAt: 0, sessions: {} };
+  return { v: 4, complete: false, incomplete: false, savedAt: 0, sessions: {} };
 }
 var state = loadState();
 function saveState() {
@@ -144,6 +144,48 @@ function num(v) {
 }
 function str(v) {
   return typeof v === "string" ? v : "";
+}
+function finite(v, min = -Infinity) {
+  if (typeof v === "number")
+    return Number.isFinite(v) && v >= min ? v : undefined;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= min ? n : undefined;
+  }
+  return;
+}
+function costOf(v) {
+  const direct = finite(v);
+  if (direct !== undefined)
+    return direct;
+  if (v && typeof v === "object")
+    return finite(v.usd);
+  return;
+}
+function firstNum(...vals) {
+  for (const v of vals) {
+    const n = finite(v, 0);
+    if (n !== undefined)
+      return n;
+  }
+  return 0;
+}
+function msgCost(m) {
+  return costOf(m?.cost) ?? costOf(m?.usage?.cost) ?? costOf(m?.tokens?.cost) ?? costOf(m?.usage?.total_cost) ?? costOf(m?.usage?.cost_usd) ?? 0;
+}
+function msgTokens(m) {
+  const tk = m?.tokens;
+  const u = m?.usage;
+  if (!tk && !u)
+    return 0;
+  const reasoning = firstNum(tk?.reasoning, tk?.reasoning_tokens, tk?.completion_tokens_details?.reasoning_tokens, u?.reasoning_tokens, u?.completion_tokens_details?.reasoning_tokens);
+  const cacheRead = firstNum(tk?.cache?.read, u?.cache?.read, tk?.prompt_tokens_details?.cached_tokens, tk?.prompt_cache_hit_tokens, tk?.cached_tokens, tk?.cache_read_input_tokens, tk?.cached_input, u?.prompt_tokens_details?.cached_tokens, u?.prompt_cache_hit_tokens, u?.cached_tokens, u?.cache_read_input_tokens, u?.cached_input);
+  const cacheWrite = firstNum(tk?.cache?.write, u?.cache?.write, tk?.prompt_tokens_details?.cache_write_tokens, tk?.cache_created_input_tokens, tk?.cache_creation_input_tokens, u?.prompt_tokens_details?.cache_write_tokens, u?.cache_created_input_tokens, u?.cache_creation_input_tokens);
+  const inputRaw = finite(tk?.input, 0) ?? finite(tk?.input_tokens, 0) ?? finite(u?.input_tokens, 0) ?? finite(u?.input, 0);
+  const input = inputRaw !== undefined ? inputRaw : Math.max(0, firstNum(tk?.prompt_tokens, u?.prompt_tokens) - cacheRead - cacheWrite);
+  const outputRaw = finite(tk?.output, 0) ?? finite(tk?.output_tokens, 0) ?? finite(u?.output_tokens, 0) ?? finite(u?.output, 0);
+  const output = outputRaw !== undefined ? outputRaw : Math.max(0, firstNum(tk?.completion_tokens, u?.completion_tokens) - reasoning);
+  return input + output + reasoning + cacheRead + cacheWrite;
 }
 function msgTime(m) {
   const t = m?.time?.created ?? m?.time;
@@ -257,9 +299,7 @@ async function collectSession(sid, updated, deadline) {
       const model = canonicalModel(str(m?.model?.id) || str(m?.modelID) || "unknown");
       const variant = str(m?.model?.variant);
       const provider = str(m?.model?.providerID) || str(m?.providerID);
-      const tk = m?.tokens;
-      const tokens = tk ? num(tk.input) + num(tk.output) + num(tk.reasoning) + num(tk.cache?.read) + num(tk.cache?.write) : 0;
-      recs.push([msgTime(m), 1, str(m?.agent) || "unknown", provider, model, num(m?.cost), tokens, variant]);
+      recs.push([msgTime(m), 1, str(m?.agent) || "unknown", provider, model, msgCost(m), msgTokens(m), variant]);
     } else if (type === "user") {
       recs.push([msgTime(m), 0, "", "", "", 0, 0, ""]);
     }
